@@ -35,6 +35,7 @@ class Voice:
         self.data, self.pos, self.rate, self.gain = data, random.uniform(0, len(data) - 1), 1.0, 0.0
 
     def add(self, mix, rate, gain):
+        if not (math.isfinite(rate) and math.isfinite(gain)): rate, gain = 1.0, 0.0
         if gain < 1e-4 and self.gain < 1e-4:
             self.rate, self.gain = rate, 0.0
             return
@@ -57,7 +58,9 @@ class Engine:
             with open(os.path.join(folder, "manifest.json")) as f: m = json.load(f)
             def load(name):
                 a = pygame.sndarray.array(pygame.mixer.Sound(os.path.join(folder, name)))
-                return (a[:, 0] if a.ndim > 1 else a).astype(np.float32) / 32768
+                x = (a[:, 0] if a.ndim > 1 else a).astype(np.float32) / 32768
+                if len(x) < 2000: raise ValueError(f"sample too short or empty: {name}")
+                return x
             self.rpms = [e["rpm"] for e in m["engine"]["ext"] if e["layer"] == "on"]
             self.engine = {layer: [Voice(load(e["file"])) for e in m["engine"]["ext"] if e["layer"] == layer]
                            for layer in ("on", "off")}
@@ -106,7 +109,8 @@ class Engine:
     def render(self, car, throttle):
         speed = math.hypot(car.vx, car.vy)
         used = self.events(car, throttle, speed)
-        self.rpm += (min(max(car.rpm, 3500), 13000) - self.rpm) * .7
+        rpm_in = car.rpm if math.isfinite(car.rpm) else 4000.0
+        self.rpm += (min(max(rpm_in, 3500), 13000) - self.rpm) * .7
         self.load += (float(throttle) - self.load) * .6
         bar = np.interp(self.rpm, *zip(*BOOSTS)) * self.load
         self.boost += (bar - self.boost) * (.2 if bar > self.boost else .4)
@@ -149,13 +153,21 @@ class Engine:
             mix[:len(part)] += part * gain
             shot[1] += CHUNK
         self.playing = [s for s in self.playing if s[1] < len(s[0])]
-        return np.tanh(mix * .9)                                    # soft limit, never clips
+        return np.tanh(np.nan_to_num(mix) * .9)                     # soft limit, never clips
 
     def update(self, car, throttle):
         if self.ok and self.on and self.channel.get_queue() is None:
-            out = (self.render(car, throttle) * 32000).astype(np.int16)
-            if self.channels > 1: out = np.repeat(out[:, None], self.channels, axis=1)
-            self.channel.queue(pygame.sndarray.make_sound(np.ascontiguousarray(out)))
+            try:
+                out = (self.render(car, throttle) * 32000).astype(np.int16)
+                if self.channels > 1: out = np.repeat(out[:, None], self.channels, axis=1)
+                self.channel.queue(pygame.sndarray.make_sound(np.ascontiguousarray(out)))
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                print("Engine sound switched off after the error above.")
+                self.ok = False
+                try: self.channel.stop()
+                except pygame.error: pass
 
     def stop(self):
         if self.ok:
